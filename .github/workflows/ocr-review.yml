@@ -16,7 +16,7 @@ permissions:
 jobs:
   code-review:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 35
     if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'Qiyuanqiii/2250-e2e-mxh8li3c-pushes'
     steps:
       - name: Checkout
@@ -45,11 +45,42 @@ jobs:
           docker logs --tail 20 ocr-review-model
           exit 1
 
+      - name: Require a tool response for tool-enabled model requests
+        shell: bash
+        run: |
+          node >"$RUNNER_TEMP/ocr-model-adapter.log" 2>&1 <<'JS' &
+          const http = require("node:http");
+          const { Readable } = require("node:stream");
+          http.createServer(async (req, res) => {
+            try {
+              if (req.method === "GET" && req.url === "/health") return res.end("ready");
+              if (req.method !== "POST" || req.url !== "/v1/chat/completions") {
+                res.writeHead(404).end();
+                return;
+              }
+              const parts = [];
+              for await (const part of req) parts.push(part);
+              const body = JSON.parse(Buffer.concat(parts));
+              if (body.tools?.length) body.tool_choice = "required";
+              const upstream = await fetch("http://127.0.0.1:8080/v1/chat/completions", {
+                method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+              });
+              res.writeHead(upstream.status, { "content-type": upstream.headers.get("content-type") });
+              Readable.fromWeb(upstream.body).on("error", () => res.destroy()).pipe(res);
+            } catch (err) {
+              console.error(err.message);
+              if (!res.headersSent) res.writeHead(502);
+              res.end();
+            }
+          }).listen(8081, "127.0.0.1");
+          JS
+          curl --fail --silent --retry 5 --retry-connrefused http://127.0.0.1:8081/health
+
       - name: Run OpenCodeReview
         id: review
         uses: ./
         with:
-          llm_url: http://127.0.0.1:8080/v1
+          llm_url: http://127.0.0.1:8081/v1
           llm_auth_token: local-runner
           llm_model: qwen3-4b-instruct
           llm_use_anthropic: 'false'
@@ -57,11 +88,12 @@ jobs:
           ocr_version: '1.14.9'
           effort: low
           review_concurrency: '1'
-          review_task_timeout: '8'
+          review_task_timeout: '12'
           background: >-
             Review the arithmetic against each function's documented units.
             Report each incorrect conversion on its return statement using code_comment.
-            When all changed functions have been reviewed, finish with task_done.
+            After code_comment has recorded all incorrect conversions, immediately call
+            task_done with state DONE to finish the review. Use tool calls for each response.
           github_token: ${{ secrets.GITHUB_TOKEN }}
           head_sha: ${{ github.event.pull_request.head.sha }}
           checkpoint_range: 'false'

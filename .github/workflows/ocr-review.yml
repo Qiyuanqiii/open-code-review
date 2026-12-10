@@ -1,20 +1,3 @@
-# OpenCodeReview - GitHub Actions PR Auto-Review Pipeline
-#
-# Reviews pull requests using the reusable composite action defined in
-# action.yml at the repo root. See that file for the full list of inputs,
-# outputs, and implementation details (retry, idempotency, artifact upload, etc.).
-#
-# Triggers:
-#   - PR opened or updated (uses pull_request_target for fork secret access)
-#
-# Required secrets (mapped to action inputs):
-#   OCR_LLM_URL           - LLM API endpoint (e.g., https://api.openai.com/v1/chat/completions)
-#   OCR_LLM_AUTH_TOKEN    - Authentication token for the LLM API
-#   OCR_LLM_MODEL         - Model name
-#   OCR_LLM_USE_ANTHROPIC - 'true' for Anthropic Claude, 'false' for OpenAI-compatible
-#
-# Note: GITHUB_TOKEN is automatically provided by GitHub Actions.
-
 name: OpenCodeReview PR Review
 
 concurrency:
@@ -22,10 +5,8 @@ concurrency:
   cancel-in-progress: true
 
 on:
-  # Use pull_request_target instead of pull_request so that secrets are
-  # available even for PRs from forks. This is safe because OCR only reads
-  # the diff and does not execute any code from the PR.
   pull_request_target:
+    branches: ['Qiyuanqiii/2250-e2e-mxh8li3c-base']
     types: [opened, synchronize]
 
 permissions:
@@ -34,30 +15,53 @@ permissions:
 
 jobs:
   code-review:
-    runs-on: self-hosted
+    runs-on: ubuntu-latest
     timeout-minutes: 30
-    container:
-      image: node:24.22.1
-    if: github.event_name == 'pull_request_target'
+    if: github.event_name == 'pull_request_target' && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'Qiyuanqiii/2250-e2e-mxh8li3c-pushes'
     steps:
-      # Materialize action.yml + scripts/ into the workspace so the local
-      # `uses: ./` action below can be resolved and loaded. For
-      # pull_request_target this checks out the trusted base branch; the
-      # composite action performs its own full checkout (fetch-depth: 0) later.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Trust workspace
-        run: git config --global --replace-all safe.directory '*'
+      - name: Start the review model on this runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          model_dir="$RUNNER_TEMP/ocr-e2e-model"
+          mkdir -p "$model_dir"
+          curl --fail --location --retry 3 --silent --show-error \
+            "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf?download=true&run=$GITHUB_RUN_ID" \
+            --output "$model_dir/reviewer.gguf"
+          echo "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  $model_dir/reviewer.gguf" | sha256sum --check
+          docker run --detach --name ocr-review-model --publish 127.0.0.1:8080:8080 \
+            --volume "$model_dir:/models:ro" \
+            ghcr.io/ggml-org/llama.cpp@sha256:e36f75e3d26605eb046942c5b1c3fff9d589664b2935e07f0c775d0792ca8be5 \
+            --model /models/reviewer.gguf --alias qwen3-4b-instruct --host 0.0.0.0 --port 8080 \
+            --ctx-size 24576 --threads "$(nproc)" --parallel 1 --jinja
+          for _ in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:8080/health >/dev/null; then exit 0; fi
+            if [ "$(docker inspect --format '{{.State.Running}}' ocr-review-model)" != true ]; then break; fi
+            sleep 2
+          done
+          docker logs --tail 20 ocr-review-model
+          exit 1
 
       - name: Run OpenCodeReview
+        id: review
         uses: ./
         with:
-          llm_url: ${{ secrets.OCR_LLM_URL }}
-          llm_auth_token: ${{ secrets.OCR_LLM_AUTH_TOKEN }}
-          llm_model: ${{ secrets.OCR_LLM_MODEL }}
-          llm_use_anthropic: ${{ secrets.OCR_LLM_USE_ANTHROPIC }}
-          llm_extra_body: '{"enable_thinking": false}'
+          llm_url: http://127.0.0.1:8080/v1
+          llm_auth_token: local-runner
+          llm_model: qwen3-4b-instruct
+          llm_use_anthropic: 'false'
+          llm_extra_body: '{"temperature":0,"seed":42}'
+          ocr_version: '1.14.9'
+          effort: low
+          review_concurrency: '1'
+          review_task_timeout: '8'
+          background: >-
+            Review the arithmetic against each function's documented units.
+            Report each incorrect conversion on its return statement using code_comment.
+            When all changed functions have been reviewed, finish with task_done.
           github_token: ${{ secrets.GITHUB_TOKEN }}
           head_sha: ${{ github.event.pull_request.head.sha }}
           checkpoint_range: 'false'
@@ -67,3 +71,18 @@ jobs:
           incremental_overlap_threshold: '0.5'
           resolve_outdated: 'false'
           upload_artifacts: 'true'
+
+      - name: Record the publication result
+        if: ${{ !cancelled() }}
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
+          REVIEW_HEAD: ${{ github.event.pull_request.head.sha }}
+          TOTAL: ${{ steps.review.outputs.comments_total }}
+          POSTED: ${{ steps.review.outputs.comments_inline }}
+          SKIPPED: ${{ steps.review.outputs.comments_skipped }}
+          FAILED: ${{ steps.review.outputs.comments_failed }}
+          STOP_REASON: ${{ steps.review.outputs.publication_stop_reason }}
+          SUMMARY_URL: ${{ steps.review.outputs.summary_comment_url }}
+        run: |
+          printf 'event=%s head=%s total=%s posted=%s skipped=%s failed=%s stop=%s summary=%s\n' \
+            "$EVENT_ACTION" "$REVIEW_HEAD" "$TOTAL" "$POSTED" "$SKIPPED" "$FAILED" "$STOP_REASON" "$SUMMARY_URL" | tee -a "$GITHUB_STEP_SUMMARY"
